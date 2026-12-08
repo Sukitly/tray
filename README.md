@@ -15,7 +15,7 @@ Fast, minimalist, open-source multi-account Gmail notifier and quick mail previe
 
 ## Privacy & Permissions
 
-Tray talks exclusively to `https://mail.google.com` using your browser's existing Gmail session cookies. Zero external servers, zero telemetry, zero Gmail OAuth setup.
+Tray talks exclusively to `https://mail.google.com` using your browser's existing Gmail session cookies (plus `www.google.com/s2/favicons` for brand sender icons). Zero external servers, zero telemetry, zero Gmail OAuth setup. See [PRIVACY.md](./PRIVACY.md) for full details.
 
 Required Chrome permissions:
 - `storage` — Persist per-account filter rules and cached inbox state locally.

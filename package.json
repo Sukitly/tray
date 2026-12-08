@@ -1,7 +1,7 @@
 {
   "name": "tray",
   "version": "0.1.0",
-  "description": "Fast, minimalist multi-account Gmail notifier and quick mail preview Chrome extension.",
+  "description": "Fast, minimalist multi-account Gmail notifier and quick mail preview. Zero OAuth, zero external servers, open source.",
   "private": true,
   "license": "GPL-3.0-only",
   "repository": {

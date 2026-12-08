@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   extractSenderBrandDomain,
   getBrandFaviconUrl,
@@ -16,8 +16,9 @@ const AVATAR_TONES = [
   "bg-teal-50 text-teal-700 dark:bg-teal-950/70 dark:text-teal-300",
 ] as const;
 
-// Remember domains whose favicon failed or returned Google's 16px default globe
-// so subsequent renders fall back to initials immediately without flicker.
+// Cache favicon outcomes across views in this popup session so cached images
+// render instantaneously without re-flickering or missing onLoad events.
+const loadedBrandDomains = new Set<string>();
 const failedBrandDomains = new Set<string>();
 
 function hashSeed(input: string): number {
@@ -36,6 +37,18 @@ function extractInitial(label: string): string {
   return cleaned[0]!.toUpperCase();
 }
 
+function getInitialImgState(
+  domain: string | null,
+): "idle" | "loaded" | "failed" {
+  if (!domain || failedBrandDomains.has(domain)) {
+    return "failed";
+  }
+  if (loadedBrandDomains.has(domain)) {
+    return "loaded";
+  }
+  return "idle";
+}
+
 export function SenderAvatar({
   name,
   email,
@@ -50,17 +63,43 @@ export function SenderAvatar({
   className?: string;
 }) {
   const domain = extractSenderBrandDomain(email);
-  const canTryFavicon = domain !== null && !failedBrandDomains.has(domain);
-
-  const [imgState, setImgState] = useState<"idle" | "loaded" | "failed">(
-    canTryFavicon ? "idle" : "failed",
+  const prevDomainRef = useRef(domain);
+  const [imgState, setImgState] = useState<"idle" | "loaded" | "failed">(() =>
+    getInitialImgState(domain),
   );
 
-  useEffect(() => {
-    setImgState(
-      domain !== null && !failedBrandDomains.has(domain) ? "idle" : "failed",
-    );
-  }, [domain]);
+  // Synchronously reset state only when domain actually changes across renders
+  // (never clobbering an already-loaded cached image on initial mount).
+  if (prevDomainRef.current !== domain) {
+    prevDomainRef.current = domain;
+    setImgState(getInitialImgState(domain));
+  }
+
+  const handleImgOutcome = useCallback(
+    (img: HTMLImageElement, targetDomain: string) => {
+      // Google s2 returns a 16x16 generic globe when a domain has no real favicon.
+      if (img.naturalWidth < 24 || img.naturalHeight < 24) {
+        failedBrandDomains.add(targetDomain);
+        setImgState("failed");
+        return;
+      }
+      loadedBrandDomains.add(targetDomain);
+      setImgState("loaded");
+    },
+    [],
+  );
+
+  const imgRefCallback = useCallback(
+    (node: HTMLImageElement | null) => {
+      if (!node || !domain) {
+        return;
+      }
+      if (node.complete && node.naturalWidth > 0) {
+        handleImgOutcome(node, domain);
+      }
+    },
+    [domain, handleImgOutcome],
+  );
 
   const tone =
     AVATAR_TONES[hashSeed((seed || name).toLowerCase()) % AVATAR_TONES.length]!;
@@ -83,20 +122,13 @@ export function SenderAvatar({
           <span className="font-semibold">{extractInitial(name)}</span>
         )}
         <img
+          ref={imgRefCallback}
+          key={domain}
           src={getBrandFaviconUrl(domain)}
           alt=""
           loading="lazy"
           referrerPolicy="no-referrer"
-          onLoad={(event) => {
-            const img = event.currentTarget;
-            // Google s2 returns a 16x16 generic globe when a domain has no real favicon.
-            if (img.naturalWidth < 24 || img.naturalHeight < 24) {
-              failedBrandDomains.add(domain);
-              setImgState("failed");
-              return;
-            }
-            setImgState("loaded");
-          }}
+          onLoad={(event) => handleImgOutcome(event.currentTarget, domain)}
           onError={() => {
             failedBrandDomains.add(domain);
             setImgState("failed");

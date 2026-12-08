@@ -1,0 +1,23 @@
+@import "../styles/app.css";
+
+html,
+body {
+  width: 540px;
+  min-height: 160px;
+  max-height: 600px;
+  margin: 0;
+  overflow: hidden;
+}
+
+#root {
+  width: 540px;
+  min-height: 160px;
+  max-height: 600px;
+  overflow: hidden;
+}
+
+.tray-scroll {
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}

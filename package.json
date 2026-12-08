@@ -1,0 +1,52 @@
+{
+  "name": "tray",
+  "version": "0.1.0",
+  "description": "Fast, minimalist multi-account Gmail notifier and quick mail preview Chrome extension.",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sukitly/tray.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Sukitly/tray/issues"
+  },
+  "homepage": "https://github.com/Sukitly/tray#readme",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "bun test",
+    "lint": "tsc --noEmit && bun run format",
+    "format": "biome check --error-on-warnings --write .",
+    "format:check": "biome check --error-on-warnings .",
+    "ci": "bun run test && bunx tsc --noEmit && bun run format:check && bun run build"
+  },
+  "dependencies": {
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "css-select": "^6.0.0",
+    "entities": "^7.0.1",
+    "lucide-react": "^1.24.0",
+    "parse5": "^8.0.0",
+    "radix-ui": "^1.6.2",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "tailwind-merge": "^3.6.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.4",
+    "@crxjs/vite-plugin": "^2.7.1",
+    "@tailwindcss/vite": "^4.3.2",
+    "@types/bun": "^1.4.5",
+    "@types/chrome": "^0.2.2",
+    "@types/node": "^26.1.1",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "6.0.3",
+    "tailwindcss": "^4.3.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.1.5"
+  }
+}

@@ -1,42 +1,37 @@
-import { memo, useEffect, useRef } from "react";
+import { memo, useEffect, useMemo, useRef } from "react";
+import { stripCssImports } from "@/lib/gmail/css";
 
 const DARK_MODE_BRIGHTNESS = 1.5;
+const MIN_FIT_SCALE = 0.55;
 
-const BASE_RESET_STYLE = `
-  :host {
-    display: block;
-    width: 100%;
-    color: #111;
+const FRAME_BASE_STYLE = `
+  html, body {
+    margin: 0;
+    padding: 0;
     background: #fff;
+    color: #111;
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     font-size: 14px;
     line-height: 1.55;
-    word-break: break-word;
+    -webkit-text-size-adjust: 100%;
   }
-  .tray-mail-body {
+  #tray-mail-root {
+    display: flow-root;
     width: 100%;
-    max-width: 100%;
-    overflow-x: auto;
     box-sizing: border-box;
-  }
-  img {
-    max-width: 100%;
-    height: auto;
   }
   pre {
     white-space: pre-wrap;
     overflow-x: auto;
   }
-  blockquote {
-    margin: 0.5rem 0;
-    padding-left: 0.75rem;
-    border-left: 2px solid #d4d4d4;
-  }
 `;
 
 export const DARK_MODE_RULES = `
-  :host {
+  html {
     filter: invert(1) hue-rotate(180deg) brightness(${DARK_MODE_BRIGHTNESS});
+    background: transparent;
+  }
+  body {
     background: transparent;
   }
   img, video {
@@ -59,23 +54,28 @@ const DARK_MODE_MEDIA_STYLE = `
   }
 `;
 
-const MIN_FIT_ZOOM = 0.55;
+function escapeClosingStyleTag(css: string): string {
+  return css.replace(/<\/style/gi, "<\\/style");
+}
 
-function buildStyleSheets(rules: string[]): CSSStyleSheet[] {
-  const sheets: CSSStyleSheet[] = [];
-  for (const css of rules) {
-    if (!css.trim()) {
-      continue;
-    }
-    try {
-      const sheet = new CSSStyleSheet();
-      sheet.replaceSync(css);
-      sheets.push(sheet);
-    } catch {
-      // Ignore malformed third-party email CSS rules.
-    }
-  }
-  return sheets;
+function buildEmailSrcDoc(contentHtml: string, styles: string[]): string {
+  const emailStyleTags = styles
+    .map((css) => stripCssImports(css).trim())
+    .filter(Boolean)
+    .map((css) => `<style>${escapeClosingStyleTag(css)}</style>`)
+    .join("\n");
+
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <base target="_blank" />
+    <style>${FRAME_BASE_STYLE}</style>
+    ${emailStyleTags}
+    <style>${DARK_MODE_MEDIA_STYLE}</style>
+  </head>
+  <body><div id="tray-mail-root">${contentHtml}</div></body>
+</html>`;
 }
 
 export const ShadowMailBody = memo(function ShadowMailBody({
@@ -85,99 +85,164 @@ export const ShadowMailBody = memo(function ShadowMailBody({
   contentHtml: string;
   styles: string[];
 }) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const shadowRef = useRef<ShadowRoot | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const srcDoc = useMemo(
+    () => buildEmailSrcDoc(contentHtml, styles),
+    [contentHtml, styles],
+  );
 
   useEffect(() => {
-    const host = hostRef.current;
-    if (!host) {
+    const container = containerRef.current;
+    const iframe = iframeRef.current;
+    if (!container || !iframe) {
       return;
     }
-    const shadow = shadowRef.current ?? host.attachShadow({ mode: "open" });
-    shadowRef.current = shadow;
 
-    shadow.adoptedStyleSheets = buildStyleSheets([
-      BASE_RESET_STYLE,
-      ...styles,
-      DARK_MODE_MEDIA_STYLE,
-    ]);
+    let rootObserver: ResizeObserver | null = null;
+    let docCleanup: (() => void) | null = null;
+    let rafId = 0;
 
-    let wrapper = shadow.querySelector<HTMLDivElement>(".tray-mail-body");
-    if (!wrapper) {
-      wrapper = document.createElement("div");
-      wrapper.className = "tray-mail-body";
-      shadow.appendChild(wrapper);
-    }
-    wrapper.style.zoom = "";
-    wrapper.innerHTML = contentHtml;
+    // Imperative, rAF-batched sizing directly on DOM nodes avoids React
+    // re-renders and layout thrashing; #tray-mail-root (flow-root) reports true
+    // content height independently of the iframe's own height.
+    const applyLayout = () => {
+      rafId = 0;
+      const doc = iframe.contentDocument;
+      const root = doc?.getElementById("tray-mail-root");
+      if (!doc || !root) {
+        return;
+      }
+      const availableWidth = container.clientWidth;
+      if (availableWidth <= 0) {
+        return;
+      }
 
-    const fitToWidth = () => {
-      wrapper.style.zoom = "";
-      const available = host.clientWidth;
-      const contentWidth = wrapper.scrollWidth;
-      if (available > 0 && contentWidth > available + 1) {
-        const scale = Math.max(MIN_FIT_ZOOM, available / contentWidth);
-        wrapper.style.zoom = String(scale);
+      const contentWidth = Math.max(availableWidth, root.scrollWidth);
+      const needsScale = contentWidth > availableWidth + 1;
+      const scale = needsScale
+        ? Math.max(MIN_FIT_SCALE, availableWidth / contentWidth)
+        : 1;
+
+      const targetWidth = needsScale ? `${contentWidth}px` : "100%";
+      if (iframe.style.width !== targetWidth) {
+        iframe.style.width = targetWidth;
+      }
+      const targetTransform = needsScale ? `scale(${scale})` : "";
+      if (iframe.style.transform !== targetTransform) {
+        iframe.style.transform = targetTransform;
+      }
+
+      const contentHeight = Math.max(60, Math.ceil(root.offsetHeight));
+      const targetFrameHeight = `${contentHeight}px`;
+      if (iframe.style.height !== targetFrameHeight) {
+        iframe.style.height = targetFrameHeight;
+      }
+      const targetContainerHeight = `${Math.ceil(contentHeight * scale)}px`;
+      if (container.style.height !== targetContainerHeight) {
+        container.style.height = targetContainerHeight;
       }
     };
 
-    const rafId = requestAnimationFrame(fitToWidth);
-
-    // Re-fit if the host width settles after the popup expands to preview width.
-    let lastWidth = host.clientWidth;
-    const resizeObserver =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => {
-            if (host.clientWidth !== lastWidth) {
-              lastWidth = host.clientWidth;
-              fitToWidth();
-            }
-          })
-        : null;
-    resizeObserver?.observe(host);
-
-    // Re-fit after external images finish loading in case they widen fixed tables.
-    const images = Array.from(wrapper.querySelectorAll("img"));
-    for (const img of images) {
-      if (!img.complete) {
-        img.addEventListener("load", fitToWidth, { once: true });
-      }
-    }
-
-    const handleClick = (event: Event) => {
-      const target = event.target as HTMLElement | null;
-      const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
-      if (!anchor) {
+    const scheduleLayout = () => {
+      if (rafId !== 0) {
         return;
       }
-      const href = anchor.getAttribute("href");
-      if (!href) {
+      rafId = requestAnimationFrame(applyLayout);
+    };
+
+    const bindFrameDocument = () => {
+      docCleanup?.();
+      docCleanup = null;
+      rootObserver?.disconnect();
+      rootObserver = null;
+
+      const doc = iframe.contentDocument;
+      const root = doc?.getElementById("tray-mail-root");
+      if (!doc || !root) {
         return;
       }
-      if (
-        href.startsWith("http://") ||
-        href.startsWith("https://") ||
-        href.startsWith("mailto:")
-      ) {
-        event.preventDefault();
-        if (typeof chrome !== "undefined" && chrome.tabs?.create) {
-          void chrome.tabs.create({ url: href });
-        } else {
-          window.open(href, "_blank", "noopener,noreferrer");
+
+      const handleClick = (event: MouseEvent) => {
+        const target = event.target as HTMLElement | null;
+        const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+        if (!anchor) {
+          return;
         }
+        const href = anchor.getAttribute("href");
+        if (!href) {
+          return;
+        }
+        if (
+          href.startsWith("http://") ||
+          href.startsWith("https://") ||
+          href.startsWith("mailto:")
+        ) {
+          event.preventDefault();
+          if (typeof chrome !== "undefined" && chrome.tabs?.create) {
+            void chrome.tabs.create({ url: href });
+          } else {
+            window.open(href, "_blank", "noopener,noreferrer");
+          }
+        }
+      };
+
+      doc.addEventListener("click", handleClick);
+
+      if (typeof ResizeObserver !== "undefined") {
+        rootObserver = new ResizeObserver(scheduleLayout);
+        rootObserver.observe(root);
       }
+
+      docCleanup = () => {
+        doc.removeEventListener("click", handleClick);
+      };
+
+      scheduleLayout();
     };
 
-    shadow.addEventListener("click", handleClick);
+    const containerObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleLayout)
+        : null;
+    containerObserver?.observe(container);
+
+    iframe.addEventListener("load", bindFrameDocument);
+    if (iframe.contentDocument?.readyState === "complete") {
+      bindFrameDocument();
+    }
+
     return () => {
-      cancelAnimationFrame(rafId);
-      resizeObserver?.disconnect();
-      for (const img of images) {
-        img.removeEventListener("load", fitToWidth);
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
       }
-      shadow.removeEventListener("click", handleClick);
+      iframe.removeEventListener("load", bindFrameDocument);
+      containerObserver?.disconnect();
+      rootObserver?.disconnect();
+      docCleanup?.();
     };
-  }, [contentHtml, styles]);
+  }, []);
 
-  return <div ref={hostRef} className="w-full min-w-0" />;
+  return (
+    <div
+      ref={containerRef}
+      style={{ height: "160px" }}
+      className="relative w-full min-w-0 overflow-hidden"
+    >
+      <iframe
+        ref={iframeRef}
+        title="Email message body"
+        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+        srcDoc={srcDoc}
+        scrolling="no"
+        style={{
+          width: "100%",
+          height: "160px",
+          transformOrigin: "top left",
+        }}
+        className="block border-0 bg-transparent"
+      />
+    </div>
+  );
 });

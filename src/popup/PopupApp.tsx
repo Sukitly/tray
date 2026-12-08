@@ -569,7 +569,7 @@ export function PopupApp() {
 
   if (activeMail) {
     return (
-      <div className="flex h-[588px] w-[660px] flex-col overflow-hidden bg-background text-foreground">
+      <div className="flex h-[588px] w-[720px] flex-col overflow-hidden bg-background text-foreground">
         <div className="min-h-0 flex-1 overflow-hidden">
           <MailDetailView
             mail={activeMail}

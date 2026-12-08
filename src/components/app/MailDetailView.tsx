@@ -364,7 +364,7 @@ export function MailDetailView({
                 </button>
 
                 {isExpanded && (
-                  <div className="px-4 pt-1 pb-5">
+                  <div className="px-2 pt-1 pb-5">
                     <ShadowMailBody
                       contentHtml={message.contentHtml}
                       styles={detail.styles}

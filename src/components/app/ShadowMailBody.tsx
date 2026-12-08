@@ -123,6 +123,19 @@ export const ShadowMailBody = memo(function ShadowMailBody({
 
     const rafId = requestAnimationFrame(fitToWidth);
 
+    // Re-fit if the host width settles after the popup expands to preview width.
+    let lastWidth = host.clientWidth;
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            if (host.clientWidth !== lastWidth) {
+              lastWidth = host.clientWidth;
+              fitToWidth();
+            }
+          })
+        : null;
+    resizeObserver?.observe(host);
+
     // Re-fit after external images finish loading in case they widen fixed tables.
     const images = Array.from(wrapper.querySelectorAll("img"));
     for (const img of images) {
@@ -158,6 +171,7 @@ export const ShadowMailBody = memo(function ShadowMailBody({
     shadow.addEventListener("click", handleClick);
     return () => {
       cancelAnimationFrame(rafId);
+      resizeObserver?.disconnect();
       for (const img of images) {
         img.removeEventListener("load", fitToWidth);
       }

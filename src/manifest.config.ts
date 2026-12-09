@@ -7,7 +7,7 @@ export default defineManifest({
   description:
     "Fast, minimalist multi-account Gmail notifier and quick mail preview. Zero OAuth, zero external servers, open source.",
   minimum_chrome_version: "127",
-  version: "0.1.0",
+  version: "0.1.1",
   permissions: [
     "storage",
     "cookies",

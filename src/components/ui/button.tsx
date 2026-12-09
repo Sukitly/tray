@@ -1,6 +1,5 @@
 import { cva, type VariantProps } from "class-variance-authority";
 import { Loader2 } from "lucide-react";
-import { Slot } from "radix-ui";
 import type * as React from "react";
 
 import { cn } from "@/lib/utils";
@@ -42,34 +41,15 @@ function Button({
   className,
   variant = "default",
   size = "default",
-  asChild = false,
   loading = false,
   disabled,
   children,
   ...props
 }: React.ComponentProps<"button"> &
   VariantProps<typeof buttonVariants> & {
-    asChild?: boolean;
     loading?: boolean;
   }) {
   const isDisabled = Boolean(disabled || loading);
-
-  if (asChild) {
-    return (
-      <Slot.Root
-        data-slot="button"
-        data-variant={variant}
-        data-size={size}
-        className={cn(buttonVariants({ variant, size, className }))}
-        aria-busy={loading || undefined}
-        aria-disabled={isDisabled || undefined}
-        tabIndex={isDisabled ? -1 : undefined}
-        {...props}
-      >
-        {children}
-      </Slot.Root>
-    );
-  }
 
   return (
     <button

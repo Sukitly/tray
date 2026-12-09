@@ -21,7 +21,12 @@ export type TrayRequest =
       mailHint?: MailSummary;
     }
   | { type: "tray:markAllAsRead"; accountEmail: string }
-  | { type: "tray:fetchThread"; accountEmail: string; messageId: string }
+  | {
+      type: "tray:fetchThread";
+      accountEmail: string;
+      messageId: string;
+      prefetch?: boolean;
+    }
   | { type: "tray:setAccountMode"; email: string; mode: AccountFilterMode }
   | {
       type: "tray:updateSettings";
@@ -77,11 +82,13 @@ export function markAllAsRead(accountEmail: string): Promise<TraySnapshot> {
 export function fetchThreadDetail(
   accountEmail: string,
   messageId: string,
+  options?: { prefetch?: boolean },
 ): Promise<ThreadDetail> {
   return sendRequest<ThreadDetail>({
     type: "tray:fetchThread",
     accountEmail,
     messageId,
+    prefetch: options?.prefetch,
   });
 }
 

@@ -25,15 +25,29 @@ function broadcastSnapshot(snapshot: TraySnapshot): void {
   }
 }
 
+let lastBadgeCount: number | null = null;
+let badgeColorsConfigured = false;
+
 async function updateBadge(unreadCount: number): Promise<void> {
+  if (lastBadgeCount === unreadCount) {
+    return;
+  }
+  lastBadgeCount = unreadCount;
   if (unreadCount <= 0) {
     await chrome.action.setBadgeText({ text: "" });
     return;
   }
   const text = unreadCount > 999 ? "999+" : String(unreadCount);
-  await chrome.action.setBadgeText({ text });
-  await chrome.action.setBadgeBackgroundColor({ color: "#171717" });
-  await chrome.action.setBadgeTextColor({ color: "#FAFAFA" });
+  if (badgeColorsConfigured) {
+    await chrome.action.setBadgeText({ text });
+    return;
+  }
+  badgeColorsConfigured = true;
+  await Promise.all([
+    chrome.action.setBadgeText({ text }),
+    chrome.action.setBadgeBackgroundColor({ color: "#171717" }),
+    chrome.action.setBadgeTextColor({ color: "#FAFAFA" }),
+  ]);
 }
 
 async function notifyNewMail(mail: MailSummary): Promise<string | null> {
@@ -68,6 +82,7 @@ const service = new TrayService({
     await chrome.notifications.clear(id);
   },
   onSnapshotChanged: broadcastSnapshot,
+  hasSnapshotListeners: () => connectedPorts.size > 0,
   onPollIntervalChanged: ensurePollAlarm,
 });
 
@@ -158,6 +173,7 @@ async function handleRequest(request: TrayRequest): Promise<TrayResponse> {
         const detail = await service.fetchThreadDetail({
           accountEmail: request.accountEmail,
           messageId: request.messageId,
+          prefetch: request.prefetch,
         });
         return { ok: true, data: detail };
       }

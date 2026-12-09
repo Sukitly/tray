@@ -96,13 +96,16 @@ export const ShadowMailBody = memo(function ShadowMailBody({
   useEffect(() => {
     const container = containerRef.current;
     const iframe = iframeRef.current;
-    if (!container || !iframe) {
+    if (!container || !iframe || !srcDoc) {
       return;
     }
 
     let rootObserver: ResizeObserver | null = null;
     let docCleanup: (() => void) | null = null;
+    let boundDoc: Document | null = null;
     let rafId = 0;
+    let probeRafId = 0;
+    let disposed = false;
 
     // Imperative, rAF-batched sizing directly on DOM nodes avoids React
     // re-renders and layout thrashing; #tray-mail-root (flow-root) reports true
@@ -152,17 +155,22 @@ export const ShadowMailBody = memo(function ShadowMailBody({
       rafId = requestAnimationFrame(applyLayout);
     };
 
-    const bindFrameDocument = () => {
+    const bindFrameDocument = (): boolean => {
+      const doc = iframe.contentDocument;
+      const root = doc?.getElementById("tray-mail-root");
+      if (!doc || !root) {
+        return false;
+      }
+      if (boundDoc === doc) {
+        scheduleLayout();
+        return true;
+      }
+
       docCleanup?.();
       docCleanup = null;
       rootObserver?.disconnect();
       rootObserver = null;
-
-      const doc = iframe.contentDocument;
-      const root = doc?.getElementById("tray-mail-root");
-      if (!doc || !root) {
-        return;
-      }
+      boundDoc = doc;
 
       const handleClick = (event: MouseEvent) => {
         const target = event.target as HTMLElement | null;
@@ -199,7 +207,24 @@ export const ShadowMailBody = memo(function ShadowMailBody({
         doc.removeEventListener("click", handleClick);
       };
 
-      scheduleLayout();
+      applyLayout();
+      return true;
+    };
+
+    // Bind as soon as #tray-mail-root is parsed instead of waiting for iframe
+    // "load" (which blocks until every remote image/tracking pixel finishes).
+    let probeAttempts = 0;
+    const probeUntilBound = () => {
+      probeRafId = 0;
+      if (disposed) {
+        return;
+      }
+      if (bindFrameDocument()) {
+        return;
+      }
+      if (++probeAttempts < 60) {
+        probeRafId = requestAnimationFrame(probeUntilBound);
+      }
     };
 
     const containerObserver =
@@ -208,21 +233,28 @@ export const ShadowMailBody = memo(function ShadowMailBody({
         : null;
     containerObserver?.observe(container);
 
-    iframe.addEventListener("load", bindFrameDocument);
-    if (iframe.contentDocument?.readyState === "complete") {
+    const handleLoad = () => {
       bindFrameDocument();
-    }
+      scheduleLayout();
+    };
+
+    iframe.addEventListener("load", handleLoad);
+    probeUntilBound();
 
     return () => {
+      disposed = true;
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
       }
-      iframe.removeEventListener("load", bindFrameDocument);
+      if (probeRafId !== 0) {
+        cancelAnimationFrame(probeRafId);
+      }
+      iframe.removeEventListener("load", handleLoad);
       containerObserver?.disconnect();
       rootObserver?.disconnect();
       docCleanup?.();
     };
-  }, []);
+  }, [srcDoc]);
 
   return (
     <div

@@ -3,6 +3,7 @@ import {
   DEFAULT_SETTINGS,
   type KnownAccount,
   type TraySettings,
+  type TraySnapshot,
 } from "./types";
 
 const STORAGE_KEYS = {
@@ -77,6 +78,55 @@ function normalizeSettings(raw: unknown): TraySettings {
         ? obj.notificationsEnabled
         : DEFAULT_SETTINGS.notificationsEnabled,
   };
+}
+
+/**
+ * Reads the last persisted TraySnapshot directly from chrome.storage.local so
+ * UI views (popup / options) can render cached mail on frame 1 without waiting
+ * for the MV3 service worker to wake and round-trip IPC.
+ */
+export async function readCachedSnapshotFromStorage(): Promise<TraySnapshot | null> {
+  if (typeof chrome === "undefined" || !chrome.storage?.local) {
+    return null;
+  }
+  try {
+    const raw = await chrome.storage.local.get([
+      STORAGE_KEYS.settings,
+      STORAGE_KEYS.accounts,
+      STORAGE_KEYS.knownAccounts,
+      STORAGE_KEYS.lastSyncedAt,
+    ]);
+    const lastSyncedRaw = raw[STORAGE_KEYS.lastSyncedAt];
+    const lastSyncedAt =
+      typeof lastSyncedRaw === "string" ? lastSyncedRaw : null;
+    const accounts = Array.isArray(raw[STORAGE_KEYS.accounts])
+      ? (raw[STORAGE_KEYS.accounts] as AccountState[])
+      : [];
+    const knownAccounts = Array.isArray(raw[STORAGE_KEYS.knownAccounts])
+      ? (raw[STORAGE_KEYS.knownAccounts] as KnownAccount[])
+      : [];
+    if (lastSyncedAt === null && accounts.length === 0) {
+      return null;
+    }
+    const settings = normalizeSettings(raw[STORAGE_KEYS.settings]);
+    let totalActiveUnread = 0;
+    for (const account of accounts) {
+      if (account.mode === "active") {
+        totalActiveUnread += account.unreadCount;
+      }
+    }
+    return {
+      accounts,
+      knownAccounts,
+      settings,
+      totalActiveUnread,
+      lastSyncedAt,
+      isSyncing: false,
+      error: null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function createChromeTrayStorage(): TrayStorage {

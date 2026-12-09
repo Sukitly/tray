@@ -331,4 +331,114 @@ describe("TrayService", () => {
     await service.openInGmail("me@gmail.com", "a1");
     expect(opened).toEqual([{ slot: 0, messageId: "a1" }]);
   });
+
+  it("bounds regular slot scans, skips unchanged storage writes, and caches/deduplicates thread details", async () => {
+    const scanMaxSlotsHistory: Array<number | undefined> = [];
+    let saveSyncCalls = 0;
+    let threadFetchCalls = 0;
+    let emittedSnapshots = 0;
+
+    let feeds: AtomFeedResult[] = [
+      {
+        slot: 0,
+        email: "me@gmail.com",
+        modified: "2025-06-03T10:00:00Z",
+        fullCount: 1,
+        mails: [makeMail("me@gmail.com", 0, "m1")],
+      },
+    ];
+
+    const baseStorage = makeMemoryStorage();
+    const storage: TrayStorage = {
+      ...baseStorage,
+      async saveSyncState(sync) {
+        saveSyncCalls++;
+        return baseStorage.saveSyncState(sync);
+      },
+    };
+
+    const service = new TrayService({
+      client: makeMockClient({
+        scanAccounts: async (opts) => {
+          scanMaxSlotsHistory.push(opts?.maxSlots);
+          return feeds.filter(
+            (f) =>
+              (opts?.maxSlots === undefined || f.slot < opts.maxSlots) &&
+              !opts?.skipSlots?.has(f.slot),
+          );
+        },
+        fetchThreadDetail: async ({ accountEmail, slot, messageId }) => {
+          threadFetchCalls++;
+          await Promise.resolve();
+          return {
+            accountEmail,
+            slot,
+            messageId,
+            subject: `Subject ${messageId}`,
+            messageCount: 1,
+            messages: [],
+            styles: [],
+          };
+        },
+      }),
+      storage,
+      updateBadge: async () => {},
+      notifyNewMail: async () => null,
+      clearNotification: async () => {},
+      onSnapshotChanged: () => {
+        emittedSnapshots++;
+      },
+      hasSnapshotListeners: () => false,
+    });
+
+    // First discovery scans all slots and saves state once; no listeners so 0 broadcasts.
+    await service.refresh({ fullDiscovery: true });
+    expect(scanMaxSlotsHistory).toEqual([undefined]);
+    expect(saveSyncCalls).toBe(1);
+    expect(emittedSnapshots).toBe(0);
+
+    // Regular poll with unchanged feed scans only slot 0 + 1 probe slot (maxSlots=2)
+    // and skips redundant saveSyncState write.
+    await service.refresh();
+    expect(scanMaxSlotsHistory).toEqual([undefined, 2]);
+    expect(saveSyncCalls).toBe(1);
+
+    // When a newly signed-in account appears in probe slot 1, service escalates to full scan.
+    feeds = [
+      ...feeds,
+      {
+        slot: 1,
+        email: "second@gmail.com",
+        modified: "2025-06-03T10:05:00Z",
+        fullCount: 0,
+        mails: [],
+      },
+    ];
+    await service.refresh();
+    expect(scanMaxSlotsHistory).toEqual([undefined, 2, 2, undefined]);
+    expect(saveSyncCalls).toBe(2);
+
+    // Concurrent prefetch + direct open deduplicates to 1 fetch and caches subsequent reads.
+    const [d1, d2] = await Promise.all([
+      service.fetchThreadDetail({
+        accountEmail: "me@gmail.com",
+        messageId: "m1",
+        prefetch: true,
+      }),
+      service.fetchThreadDetail({
+        accountEmail: "me@gmail.com",
+        messageId: "m1",
+      }),
+    ]);
+    expect(d1.messageId).toBe("m1");
+    expect(d2.messageId).toBe("m1");
+    expect(threadFetchCalls).toBe(1);
+
+    const d3 = await service.fetchThreadDetail({
+      accountEmail: "me@gmail.com",
+      messageId: "m1",
+    });
+    expect(d3.messageId).toBe("m1");
+    expect(threadFetchCalls).toBe(1);
+  });
 });

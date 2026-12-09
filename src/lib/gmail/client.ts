@@ -16,7 +16,6 @@ import {
 export const MAX_ACCOUNT_SLOTS = 10;
 const GMAIL_ORIGIN = "https://mail.google.com";
 const TAB_RECOVERY_TIMEOUT_MS = 10_000;
-const TAB_RECOVERY_POLL_MS = 250;
 const TAB_LINGER_MS = 300;
 
 export class GmailReauthError extends Error {
@@ -99,6 +98,7 @@ export interface GmailClient {
     accountEmail: string;
     slot: number;
     messageId: string;
+    skipRecovery?: boolean;
   }) => Promise<ThreadDetail>;
   executeAction: (input: {
     slot: number;
@@ -119,6 +119,7 @@ interface BackgroundTabLease {
 
 export function createGmailClient(deps: GmailClientDeps): GmailClient {
   const ikCache = new Map<number, string>();
+  const ikInFlight = new Map<number, Promise<string>>();
   const leases = new Map<number, BackgroundTabLease>();
   const lingerMs = deps.tabLingerMs ?? TAB_LINGER_MS;
 
@@ -161,47 +162,75 @@ export function createGmailClient(deps: GmailClientDeps): GmailClient {
       if (cached) {
         return cached;
       }
-    }
-
-    if (options?.tabId != null) {
-      const tabIk = await deps.execFetchIkInTab(options.tabId, slot);
-      if (tabIk) {
-        ikCache.set(slot, tabIk);
-        return tabIk;
+      const pending = ikInFlight.get(slot);
+      if (pending) {
+        return pending;
       }
     }
 
-    const storageKey = `tray:ik-page:${slot}`;
-    const storedPage = await deps.storageGet(storageKey);
-    const startUrl = storedPage || `${GMAIL_ORIGIN}/mail/u/${slot}/s/`;
+    const ikTokenKey = `tray:ik:${slot}`;
+    const task = (async (): Promise<string> => {
+      if (!options?.forceRefresh) {
+        const persistedIk = await deps.storageGet(ikTokenKey);
+        if (persistedIk) {
+          ikCache.set(slot, persistedIk);
+          return persistedIk;
+        }
+      }
 
-    let currentUrl = startUrl;
-    for (let hop = 0; hop < 5; hop++) {
-      const resp = await deps.fetch(currentUrl, { credentials: "include" });
-      const html = await resp.text();
-      if (!resp.ok || isSpreauthResponse(resp.url, html)) {
-        const reauthUrl = extractSpreauthUrl(html) ?? undefined;
-        throw new GmailReauthError(
-          slot,
-          "re-auth redirect while resolving ik",
-          reauthUrl,
-        );
+      if (options?.tabId != null) {
+        const tabIk = await deps.execFetchIkInTab(options.tabId, slot);
+        if (tabIk) {
+          ikCache.set(slot, tabIk);
+          void deps.storageSet(ikTokenKey, tabIk).catch(() => {});
+          return tabIk;
+        }
       }
-      const ik = extractIkFromHtml(html);
-      if (ik) {
-        ikCache.set(slot, ik);
-        return ik;
+
+      const storageKey = `tray:ik-page:${slot}`;
+      const storedPage = await deps.storageGet(storageKey);
+      const startUrl = storedPage || `${GMAIL_ORIGIN}/mail/u/${slot}/s/`;
+
+      let currentUrl = startUrl;
+      for (let hop = 0; hop < 5; hop++) {
+        const resp = await deps.fetch(currentUrl, { credentials: "include" });
+        const html = await resp.text();
+        if (!resp.ok || isSpreauthResponse(resp.url, html)) {
+          const reauthUrl = extractSpreauthUrl(html) ?? undefined;
+          throw new GmailReauthError(
+            slot,
+            "re-auth redirect while resolving ik",
+            reauthUrl,
+          );
+        }
+        const ik = extractIkFromHtml(html);
+        if (ik) {
+          ikCache.set(slot, ik);
+          void deps.storageSet(ikTokenKey, ik).catch(() => {});
+          return ik;
+        }
+        const refreshUrl = extractMetaRefreshUrl(html, currentUrl);
+        if (refreshUrl) {
+          await deps.storageSet(storageKey, refreshUrl);
+          currentUrl = refreshUrl;
+          continue;
+        }
+        break;
       }
-      const refreshUrl = extractMetaRefreshUrl(html, currentUrl);
-      if (refreshUrl) {
-        await deps.storageSet(storageKey, refreshUrl);
-        currentUrl = refreshUrl;
-        continue;
-      }
-      break;
+
+      throw new GmailReauthError(slot, "unable to extract ID_KEY");
+    })();
+
+    if (!options?.forceRefresh) {
+      ikInFlight.set(slot, task);
     }
-
-    throw new GmailReauthError(slot, "unable to extract ID_KEY");
+    try {
+      return await task;
+    } finally {
+      if (ikInFlight.get(slot) === task) {
+        ikInFlight.delete(slot);
+      }
+    }
   }
 
   function borrowRecoveryTab(
@@ -274,14 +303,16 @@ export function createGmailClient(deps: GmailClientDeps): GmailClient {
     action: GmailActionKind,
     options: { forceFreshIk: boolean; tabId: number | null },
   ): Promise<void> {
-    const at = await readFreshAt(slot);
+    const [at, ik] = await Promise.all([
+      readFreshAt(slot),
+      resolveIk(slot, {
+        forceRefresh: options.forceFreshIk,
+        tabId: options.tabId,
+      }),
+    ]);
     if (!at) {
       throw new GmailReauthError(slot, "missing GMAIL_AT cookie");
     }
-    const ik = await resolveIk(slot, {
-      forceRefresh: options.forceFreshIk,
-      tabId: options.tabId,
-    });
     const code = ACTION_CODE_MAP[action];
 
     const sjr = JSON.stringify([
@@ -347,12 +378,14 @@ export function createGmailClient(deps: GmailClientDeps): GmailClient {
       `${GMAIL_ORIGIN}/mail/u/${slot}/feed/atom?t=${deps.now()}`,
       { credentials: "include" },
     );
-    const text = await resp.text();
     // Out-of-range slots 302 redirect back to /u/0; signed-out sessions redirect
-    // to accounts.google.com. Verifying resp.url matches the requested slot is mandatory.
+    // to accounts.google.com. Verify resp.url BEFORE reading the body so
+    // redirected responses are cancelled immediately without decoding XML.
     if (!resp.ok || parseAccountSlot(resp.url) !== slot) {
+      void resp.body?.cancel?.().catch(() => {});
       return null;
     }
+    const text = await resp.text();
     return extractAtomFeed(text, slot);
   }
 
@@ -421,11 +454,12 @@ export function createGmailClient(deps: GmailClientDeps): GmailClient {
     accountEmail: string;
     slot: number;
     messageId: string;
+    skipRecovery?: boolean;
   }): Promise<ThreadDetail> {
     try {
       return await fetchThreadDetailOnce(input);
     } catch (err) {
-      if (!(err instanceof GmailReauthError)) {
+      if (!(err instanceof GmailReauthError) || input.skipRecovery) {
         throw err;
       }
       const lease = borrowRecoveryTab(input.slot, err.reauthUrl);
@@ -555,8 +589,10 @@ export function createGmailClient(deps: GmailClientDeps): GmailClient {
   function clearIkCache(slot?: number): void {
     if (slot === undefined) {
       ikCache.clear();
+      ikInFlight.clear();
     } else {
       ikCache.delete(slot);
+      ikInFlight.delete(slot);
     }
   }
 
@@ -631,10 +667,6 @@ async function injectedFetchIk(
   return null;
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 export function createChromeGmailClient(): GmailClient {
   const ownBackgroundTabs = new Set<number>();
 
@@ -652,12 +684,14 @@ export function createChromeGmailClient(): GmailClient {
         return direct.value;
       }
       const stores = await chrome.cookies.getAllCookieStores();
-      for (const store of stores) {
-        const found = await chrome.cookies.get({
-          url,
-          name,
-          storeId: store.id,
-        });
+      const results = await Promise.all(
+        stores.map((store) =>
+          chrome.cookies
+            .get({ url, name, storeId: store.id })
+            .catch(() => null),
+        ),
+      );
+      for (const found of results) {
         if (found?.value) {
           return found.value;
         }
@@ -700,28 +734,94 @@ export function createChromeGmailClient(): GmailClient {
       }
       ownBackgroundTabs.add(tabId);
 
-      const deadline = Date.now() + TAB_RECOVERY_TIMEOUT_MS;
-      while (Date.now() < deadline) {
-        await sleepMs(TAB_RECOVERY_POLL_MS);
-        const current = await chrome.tabs.get(tabId).catch(() => null);
-        if (!current) {
-          ownBackgroundTabs.delete(tabId);
-          return null;
-        }
-        const currentUrl = current.url ?? "";
-        const isLoadedTargetSlot =
-          current.status === "complete" &&
-          currentUrl.startsWith(`${GMAIL_ORIGIN}/mail/`) &&
-          !currentUrl.includes("spreauth") &&
-          parseAccountSlot(currentUrl) === slot;
-        if (isLoadedTargetSlot && (await checkCookieReady())) {
-          return tabId;
-        }
-      }
+      // Event-driven readiness check: wakes immediately on tab load completion
+      // or GMAIL_AT cookie writes instead of fixed 250ms polling.
+      return new Promise<number | null>((resolve) => {
+        let settled = false;
+        let checking = false;
+        let tabLoaded = false;
 
-      ownBackgroundTabs.delete(tabId);
-      await chrome.tabs.remove(tabId).catch(() => {});
-      return null;
+        const finish = (result: number | null) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timeoutId);
+          chrome.tabs.onUpdated.removeListener(onUpdated);
+          chrome.tabs.onRemoved.removeListener(onRemoved);
+          chrome.cookies.onChanged.removeListener(onCookieChanged);
+          if (result === null) {
+            ownBackgroundTabs.delete(tabId);
+            void chrome.tabs.remove(tabId).catch(() => {});
+          }
+          resolve(result);
+        };
+
+        const evaluate = async () => {
+          if (settled || checking) {
+            return;
+          }
+          checking = true;
+          try {
+            const current = await chrome.tabs.get(tabId).catch(() => null);
+            if (!current) {
+              finish(null);
+              return;
+            }
+            const currentUrl = current.url ?? "";
+            const isLoadedTargetSlot =
+              current.status === "complete" &&
+              currentUrl.startsWith(`${GMAIL_ORIGIN}/mail/`) &&
+              !currentUrl.includes("spreauth") &&
+              parseAccountSlot(currentUrl) === slot;
+            tabLoaded = isLoadedTargetSlot;
+            if (isLoadedTargetSlot && (await checkCookieReady())) {
+              finish(tabId);
+            }
+          } finally {
+            checking = false;
+          }
+        };
+
+        const onUpdated = (
+          updatedTabId: number,
+          changeInfo: chrome.tabs.OnUpdatedInfo,
+        ) => {
+          if (
+            updatedTabId === tabId &&
+            (changeInfo.status === "complete" || changeInfo.url !== undefined)
+          ) {
+            void evaluate();
+          }
+        };
+
+        const onRemoved = (removedTabId: number) => {
+          if (removedTabId === tabId) {
+            finish(null);
+          }
+        };
+
+        const onCookieChanged = (
+          changeInfo: chrome.cookies.CookieChangeInfo,
+        ) => {
+          if (
+            tabLoaded &&
+            !changeInfo.removed &&
+            changeInfo.cookie.name === "GMAIL_AT"
+          ) {
+            void evaluate();
+          }
+        };
+
+        const timeoutId = setTimeout(() => {
+          finish(null);
+        }, TAB_RECOVERY_TIMEOUT_MS);
+
+        chrome.tabs.onUpdated.addListener(onUpdated);
+        chrome.tabs.onRemoved.addListener(onRemoved);
+        chrome.cookies.onChanged.addListener(onCookieChanged);
+        void evaluate();
+      });
     },
     async closeTab(tabId) {
       ownBackgroundTabs.delete(tabId);

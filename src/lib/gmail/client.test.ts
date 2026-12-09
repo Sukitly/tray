@@ -234,6 +234,87 @@ describe("createGmailClient.executeAction", () => {
       client.executeAction({ slot: 0, threadId: "t9", action: "read" }),
     ).rejects.toBeInstanceOf(GmailReauthError);
   });
+
+  it("persists ik across client restarts and deduplicates concurrent ik fetches", async () => {
+    const sharedStorage = new Map<string, string>();
+    let ikFetchCount = 0;
+
+    const makeDeps = () =>
+      createMockDeps({
+        storageGet: async (k) => sharedStorage.get(k),
+        storageSet: async (k, v) => {
+          sharedStorage.set(k, v);
+        },
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/s/")) {
+            ikFetchCount++;
+            return makeResponse("var ID_KEY = 'ik-persisted';", url);
+          }
+          return makeResponse(")]}'\n10&[null,[[null,null]]]", url);
+        },
+      });
+
+    // 5 concurrent actions on a cold cache should trigger only 1 /s/ fetch.
+    const client1 = createGmailClient(makeDeps());
+    await Promise.all(
+      ["t1", "t2", "t3", "t4", "t5"].map((threadId) =>
+        client1.executeAction({ slot: 0, threadId, action: "read" }),
+      ),
+    );
+    expect(ikFetchCount).toBe(1);
+
+    // Simulated service worker restart: new client reuses persisted ik with 0 /s/ fetches.
+    const client2 = createGmailClient(makeDeps());
+    await client2.executeAction({ slot: 0, threadId: "t6", action: "read" });
+    expect(ikFetchCount).toBe(1);
+  });
+
+  it("skips reading redirected feed bodies and avoids tab recovery on prefetch", async () => {
+    let textCalled = false;
+    let tabOpened = false;
+
+    const client = createGmailClient(
+      createMockDeps({
+        openAndWaitGmailTab: async () => {
+          tabOpened = true;
+          return 123;
+        },
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.includes("/feed/atom")) {
+            const resp = makeResponse(
+              makeAtom("primary@gmail.com"),
+              "https://mail.google.com/mail/u/0/feed/atom",
+            );
+            resp.text = async () => {
+              textCalled = true;
+              return "";
+            };
+            return resp;
+          }
+          return makeResponse(
+            '<script>location="/mail/u/0/spreauth"</script>',
+            url,
+          );
+        },
+      }),
+    );
+
+    const feed = await client.fetchFeedForSlot(4);
+    expect(feed).toBeNull();
+    expect(textCalled).toBe(false);
+
+    await expect(
+      client.fetchThreadDetail({
+        accountEmail: "primary@gmail.com",
+        slot: 0,
+        messageId: "m1",
+        skipRecovery: true,
+      }),
+    ).rejects.toBeInstanceOf(GmailReauthError);
+    expect(tabOpened).toBe(false);
+  });
 });
 
 describe("createGmailClient.openInGmail", () => {

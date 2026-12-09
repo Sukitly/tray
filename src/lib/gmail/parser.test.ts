@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { parseGmailPrintDate } from "./date";
 import {
+  extractAtFromHtmlFallback,
   extractAtomFeed,
+  extractMetaRefreshUrl,
   extractSpreauthUrl,
   extractThreadMail,
   isSpreauthResponse,
@@ -224,5 +226,67 @@ describe("action response diagnostics", () => {
     expect(
       extractSpreauthUrl("https://evil.example.com/mail/u/0/spreauth"),
     ).toBeNull();
+  });
+
+  it("extracts meta refresh URLs and HTML fallback at tokens without full DOM parsing", () => {
+    expect(
+      extractMetaRefreshUrl(
+        '<html><head><meta http-equiv="refresh" content="0; url=/mail/u/1/s/?ik=abc&amp;v=1"></head></html>',
+        "https://mail.google.com/mail/u/1/s/",
+      ),
+    ).toBe("https://mail.google.com/mail/u/1/s/?ik=abc&v=1");
+    expect(
+      extractMetaRefreshUrl(
+        '<meta http-equiv="refresh" content="0; url=https://evil.example.com/phish">',
+        "https://mail.google.com/mail/u/1/s/",
+      ),
+    ).toBeNull();
+
+    expect(
+      extractAtFromHtmlFallback(
+        '<a href="/mail/u/0/h/abc/?v=c&amp;at=AF6bup123&amp;th=1">Read</a>',
+      ),
+    ).toBe("AF6bup123");
+    expect(
+      extractAtFromHtmlFallback(
+        '<form><input type="hidden" name="at" value="AF6bup456"></form>',
+      ),
+    ).toBe("AF6bup456");
+  });
+
+  it("strips obfuscated javascript URIs, iframes, forms, and preserves nested divs/tables", () => {
+    const html = `<!doctype html>
+<html>
+  <head><title>Gmail - Security Test</title></head>
+  <body>
+    <table class="message">
+      <tr><td><b>Sec</b> &lt;sec@example.com&gt;</td></tr>
+      <tr><td>
+        <div style="overflow: hidden">
+          <!-- hidden comment -->
+          <iframe src="https://evil.test"><iframe>nested</iframe></iframe>
+          <form action="https://evil.test"><input name="pw" /></form>
+          <div style="background-image: url(https://cdn.example.com/bg.png)">
+            <table><tr><td><a href="  java&#x09;script:alert(1)">xss</a></td></tr></table>
+          </div>
+          <img src="?ui=2&amp;pixel=1" width="1" height="1" />
+        </div>
+      </td></tr>
+    </table>
+  </body>
+</html>`;
+    const detail = extractThreadMail(html, {
+      accountEmail: "u@gmail.com",
+      slot: 0,
+      messageId: "m-sec",
+    });
+    expect(detail.messages).toHaveLength(1);
+    const body = detail.messages[0]!.contentHtml;
+    expect(body).not.toContain("iframe");
+    expect(body).not.toContain("<form");
+    expect(body).not.toContain("javascript:");
+    expect(body).toContain('data-email-bg=""');
+    // 1x1 tracking pixel src is left unrewritten
+    expect(body).toContain('src="?ui=2&amp;pixel=1"');
   });
 });

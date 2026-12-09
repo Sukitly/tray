@@ -1,6 +1,6 @@
 import { RefreshCw, ShieldCheck } from "lucide-react";
 import { ToggleGroup } from "radix-ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ErrorBoundary } from "@/components/app/ErrorBoundary";
 import { TrayLogo } from "@/components/app/TrayLogo";
@@ -14,9 +14,12 @@ import {
   setAccountMode,
   updateSettings,
 } from "@/lib/messages";
+import { readCachedSnapshotFromStorage } from "@/lib/storage";
 import type { AccountFilterMode, TraySnapshot } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import "@/styles/app.css";
+
+const cachedSnapshotPromise = readCachedSnapshotFromStorage();
 
 const POLL_INTERVAL_OPTIONS = [
   { value: "0.5", label: "30s" },
@@ -29,11 +32,13 @@ function SettingsApp() {
   const [snapshot, setSnapshot] = useState<TraySnapshot | null>(null);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const liveSnapshotReceivedRef = useRef(false);
 
   const load = useCallback(async () => {
     setError(null);
     try {
       const initial = await getSnapshot();
+      liveSnapshotReceivedRef.current = true;
       setSnapshot(initial);
     } catch (caught) {
       setError(
@@ -43,6 +48,12 @@ function SettingsApp() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void cachedSnapshotPromise.then((cached) => {
+      if (active && cached && !liveSnapshotReceivedRef.current) {
+        setSnapshot(cached);
+      }
+    });
     void load();
     const port = chrome.runtime.connect({ name: POPUP_PORT_NAME });
     const onMessage = (msg: unknown) => {
@@ -53,11 +64,13 @@ function SettingsApp() {
         (msg as { type: unknown }).type === SNAPSHOT_EVENT_TYPE &&
         "snapshot" in msg
       ) {
+        liveSnapshotReceivedRef.current = true;
         setSnapshot((msg as { snapshot: TraySnapshot }).snapshot);
       }
     };
     port.onMessage.addListener(onMessage);
     return () => {
+      active = false;
       port.onMessage.removeListener(onMessage);
       port.disconnect();
     };

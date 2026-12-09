@@ -120,6 +120,32 @@ export function parseGmailPrintDate(raw: string): string {
   return "";
 }
 
+const compactTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+const compactMonthDayFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+});
+
+const compactFullDateFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+});
+
+const detailDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
 /**
  * Formats an ISO timestamp for compact mail rows (e.g., "10:12", "Jun 3", "Jun 3, 2024").
  */
@@ -138,23 +164,12 @@ export function formatCompactMailTime(
     date.getDate() === now.getDate();
 
   if (sameDay) {
-    return date.toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
+    return compactTimeFormatter.format(date);
   }
   if (sameYear) {
-    return date.toLocaleDateString([], {
-      month: "short",
-      day: "numeric",
-    });
+    return compactMonthDayFormatter.format(date);
   }
-  return date.toLocaleDateString([], {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+  return compactFullDateFormatter.format(date);
 }
 
 export function formatDetailDateTime(iso: string): string {
@@ -162,12 +177,5 @@ export function formatDetailDateTime(iso: string): string {
   if (Number.isNaN(date.getTime())) {
     return "";
   }
-  return date.toLocaleString([], {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return detailDateTimeFormatter.format(date);
 }

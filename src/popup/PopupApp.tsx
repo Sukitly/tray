@@ -6,7 +6,6 @@ import {
   RefreshCw,
   Settings,
 } from "lucide-react";
-import { DropdownMenu } from "radix-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { MailDetailView } from "@/components/app/MailDetailView";
 import { TrayLogo } from "@/components/app/TrayLogo";
@@ -24,6 +23,7 @@ import {
   SNAPSHOT_EVENT_TYPE,
 } from "@/lib/messages";
 import type {
+  AccountState,
   GmailActionKind,
   MailSummary,
   ThreadDetail,
@@ -53,7 +53,11 @@ function formatFriendlyError(
   return raw || fallback;
 }
 
-export function PopupApp() {
+export function PopupApp({
+  initialSnapshotPromise,
+}: {
+  initialSnapshotPromise?: Promise<TraySnapshot | null>;
+} = {}) {
   const [snapshot, setSnapshot] = useState<TraySnapshot | null>(null);
   const [filterEmail, setFilterEmail] = useState<string | null>(null);
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
@@ -67,13 +71,18 @@ export function PopupApp() {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [detailBusyAction, setDetailBusyAction] =
-    useState<GmailActionKind | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const detailCacheRef = useRef<Map<string, ThreadDetail>>(new Map());
+  const detailInFlightRef = useRef<
+    Map<string, { promise: Promise<ThreadDetail>; prefetch: boolean }>
+  >(new Map());
   const detailRequestIdRef = useRef(0);
+  const hoverPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const liveSnapshotReceivedRef = useRef(false);
 
   const showTransientNotice = useCallback((message: string) => {
     setNotice(message);
@@ -106,9 +115,19 @@ export function PopupApp() {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  // Connect live port to receive background snapshot updates and hydrate immediately.
+  // Hydrate immediately from local storage (frame 1, zero SW wake wait), then
+  // connect live port and refresh in the background.
   useEffect(() => {
     let active = true;
+
+    if (initialSnapshotPromise) {
+      void initialSnapshotPromise.then((cached) => {
+        if (active && cached && !liveSnapshotReceivedRef.current) {
+          setSnapshot(cached);
+        }
+      });
+    }
+
     const port = chrome.runtime.connect({ name: POPUP_PORT_NAME });
     const handlePortMessage = (msg: unknown) => {
       if (
@@ -118,6 +137,7 @@ export function PopupApp() {
         (msg as { type: unknown }).type === SNAPSHOT_EVENT_TYPE &&
         "snapshot" in msg
       ) {
+        liveSnapshotReceivedRef.current = true;
         setSnapshot((msg as { snapshot: TraySnapshot }).snapshot);
       }
     };
@@ -126,12 +146,14 @@ export function PopupApp() {
     void getSnapshot()
       .then((initial) => {
         if (active) {
+          liveSnapshotReceivedRef.current = true;
           setSnapshot(initial);
         }
         return refreshAccounts(false);
       })
       .then((fresh) => {
         if (active) {
+          liveSnapshotReceivedRef.current = true;
           setSnapshot(fresh);
         }
       })
@@ -145,10 +167,13 @@ export function PopupApp() {
 
     return () => {
       active = false;
+      if (hoverPrefetchTimerRef.current !== null) {
+        clearTimeout(hoverPrefetchTimerRef.current);
+      }
       port.onMessage.removeListener(handlePortMessage);
       port.disconnect();
     };
-  }, [showTransientNotice]);
+  }, [initialSnapshotPromise, showTransientNotice]);
 
   const accounts = snapshot?.accounts ?? [];
   const unreadAccounts = useMemo(() => getUnreadAccounts(accounts), [accounts]);
@@ -206,6 +231,73 @@ export function PopupApp() {
     }
   }, [focusedIndex, triageList.length]);
 
+  const reauthEmailSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of reauthAccounts) {
+      set.add(acc.email);
+    }
+    return set;
+  }, [reauthAccounts]);
+
+  const prefetchDetailForMail = useCallback(
+    (mail: MailSummary) => {
+      if (
+        detailCacheRef.current.has(mail.key) ||
+        detailInFlightRef.current.has(mail.key) ||
+        reauthEmailSet.has(mail.accountEmail)
+      ) {
+        return;
+      }
+      const promise = fetchThreadDetail(mail.accountEmail, mail.messageId, {
+        prefetch: true,
+      }).then((loaded) => {
+        detailCacheRef.current.set(mail.key, loaded);
+        return loaded;
+      });
+      const entry = { promise, prefetch: true };
+      detailInFlightRef.current.set(mail.key, entry);
+      void promise
+        .catch(() => {
+          // Speculative prefetch errors are intentionally silent.
+        })
+        .finally(() => {
+          if (detailInFlightRef.current.get(mail.key) === entry) {
+            detailInFlightRef.current.delete(mail.key);
+          }
+        });
+    },
+    [reauthEmailSet],
+  );
+
+  const scheduleHoverPrefetch = useCallback(
+    (mail: MailSummary) => {
+      if (
+        detailCacheRef.current.has(mail.key) ||
+        detailInFlightRef.current.has(mail.key)
+      ) {
+        return;
+      }
+      if (hoverPrefetchTimerRef.current !== null) {
+        clearTimeout(hoverPrefetchTimerRef.current);
+      }
+      hoverPrefetchTimerRef.current = setTimeout(() => {
+        hoverPrefetchTimerRef.current = null;
+        prefetchDetailForMail(mail);
+      }, 40);
+    },
+    [prefetchDetailForMail],
+  );
+
+  // Prefetch the keyboard-focused row so pressing Enter opens instantaneously.
+  useEffect(() => {
+    if (!activeMail && focusedIndex >= 0) {
+      const target = triageList[focusedIndex];
+      if (target) {
+        prefetchDetailForMail(target);
+      }
+    }
+  }, [activeMail, focusedIndex, prefetchDetailForMail, triageList]);
+
   const loadDetailForMail = useCallback(async (mail: MailSummary) => {
     const cached = detailCacheRef.current.get(mail.key);
     if (cached) {
@@ -220,7 +312,29 @@ export function PopupApp() {
     setDetailLoading(true);
     setDetailError(null);
     try {
-      const loaded = await fetchThreadDetail(mail.accountEmail, mail.messageId);
+      let loaded: ThreadDetail;
+      const existing = detailInFlightRef.current.get(mail.key);
+      if (existing) {
+        try {
+          loaded = await existing.promise;
+        } catch (err) {
+          if (!existing.prefetch) {
+            throw err;
+          }
+          loaded = await fetchThreadDetail(mail.accountEmail, mail.messageId);
+        }
+      } else {
+        const promise = fetchThreadDetail(mail.accountEmail, mail.messageId);
+        const entry = { promise, prefetch: false };
+        detailInFlightRef.current.set(mail.key, entry);
+        try {
+          loaded = await promise;
+        } finally {
+          if (detailInFlightRef.current.get(mail.key) === entry) {
+            detailInFlightRef.current.delete(mail.key);
+          }
+        }
+      }
       detailCacheRef.current.set(mail.key, loaded);
       if (detailRequestIdRef.current === requestId) {
         setDetail(loaded);
@@ -340,6 +454,21 @@ export function PopupApp() {
     return detailQueue.findIndex((m) => m.key === activeMail.key);
   }, [activeMail, detailQueue]);
 
+  // Prefetch adjacent messages in detail view so j/k/e navigation is instant.
+  useEffect(() => {
+    if (activeDetailIndex === -1) {
+      return;
+    }
+    const nextMail = detailQueue[activeDetailIndex + 1];
+    if (nextMail) {
+      prefetchDetailForMail(nextMail);
+    }
+    const prevMail = detailQueue[activeDetailIndex - 1];
+    if (prevMail) {
+      prefetchDetailForMail(prevMail);
+    }
+  }, [activeDetailIndex, detailQueue, prefetchDetailForMail]);
+
   const navigateDetail = useCallback(
     (delta: -1 | 1) => {
       if (activeDetailIndex === -1) {
@@ -359,46 +488,35 @@ export function PopupApp() {
   );
 
   const handleDetailAction = useCallback(
-    async (action: GmailActionKind) => {
+    (action: GmailActionKind) => {
       if (!activeMail) {
         return;
       }
-      setDetailBusyAction(action);
-      try {
-        const next = await performMailAction({
-          accountEmail: activeMail.accountEmail,
-          messageId: activeMail.messageId,
-          action,
-          mailHint: activeMail,
+      const targetMail = activeMail;
+
+      // Apply optimistic UI transition immediately (0ms perceived latency)
+      // while syncing the write to Gmail in the background.
+      if (action === "star" || action === "unstar") {
+        const updated = { ...targetMail, starred: action === "star" };
+        setActiveMail(updated);
+        setSessionReadMails((prev) => {
+          if (!prev.has(targetMail.key)) {
+            return prev;
+          }
+          const nextMap = new Map(prev);
+          nextMap.set(targetMail.key, updated);
+          return nextMap;
         });
-        setSnapshot(next);
-
-        if (action === "star" || action === "unstar") {
-          const updated = { ...activeMail, starred: action === "star" };
-          setActiveMail(updated);
-          setSessionReadMails((prev) => {
-            if (!prev.has(activeMail.key)) {
-              return prev;
-            }
-            const nextMap = new Map(prev);
-            nextMap.set(activeMail.key, updated);
-            return nextMap;
-          });
-          return;
-        }
-
-        if (action === "unread") {
-          forgetSessionRead(activeMail.key);
-          setActiveMail(null);
-          setDetail(null);
-          return;
-        }
-
-        // Archive / delete / spam: remove permanently from session list and advance.
-        forgetSessionRead(activeMail.key);
-        const nextMail = pickNextMailAfterDispose(detailQueue, activeMail.key);
+      } else if (action === "unread") {
+        forgetSessionRead(targetMail.key);
+        setActiveMail(null);
+        setDetail(null);
+      } else {
+        // Archive / delete / spam: advance immediately to the next prefetched mail.
+        forgetSessionRead(targetMail.key);
+        const nextMail = pickNextMailAfterDispose(detailQueue, targetMail.key);
         const remainingQueue = detailQueue.filter(
-          (m) => m.key !== activeMail.key,
+          (m) => m.key !== targetMail.key,
         );
         if (nextMail) {
           openMailPreview(
@@ -411,13 +529,39 @@ export function PopupApp() {
           setDetail(null);
           setDetailQueue([]);
         }
-      } catch (caught) {
-        showTransientNotice(
-          formatFriendlyError(caught, "Action failed", activeMail.accountEmail),
-        );
-      } finally {
-        setDetailBusyAction(null);
       }
+
+      void performMailAction({
+        accountEmail: targetMail.accountEmail,
+        messageId: targetMail.messageId,
+        action,
+        mailHint: targetMail,
+      })
+        .then((next) => {
+          setSnapshot(next);
+        })
+        .catch((caught) => {
+          if (action === "star" || action === "unstar") {
+            setActiveMail((curr) =>
+              curr?.key === targetMail.key ? targetMail : curr,
+            );
+            setSessionReadMails((prev) => {
+              if (!prev.has(targetMail.key)) {
+                return prev;
+              }
+              const nextMap = new Map(prev);
+              nextMap.set(targetMail.key, targetMail);
+              return nextMap;
+            });
+          }
+          showTransientNotice(
+            formatFriendlyError(
+              caught,
+              "Action failed",
+              targetMail.accountEmail,
+            ),
+          );
+        });
     },
     [
       activeMail,
@@ -429,6 +573,10 @@ export function PopupApp() {
     ],
   );
 
+  const handleOpenMailInGmail = useCallback((target: MailSummary) => {
+    void openInGmail(target.accountEmail, target.messageId);
+  }, []);
+
   const handleMarkVisibleRead = useCallback(async () => {
     const targets = filterEmail
       ? unreadAccounts.filter((a) => a.email === filterEmail)
@@ -438,11 +586,11 @@ export function PopupApp() {
     }
     setMarkingAll(true);
     try {
-      let latest: TraySnapshot | null = null;
-      for (const account of targets) {
-        latest = await markAllAsRead(account.email);
-      }
+      const snapshots = await Promise.all(
+        targets.map((account) => markAllAsRead(account.email)),
+      );
       setSessionReadMails(new Map());
+      const latest = snapshots[snapshots.length - 1];
       if (latest) {
         setSnapshot(latest);
       }
@@ -566,6 +714,7 @@ export function PopupApp() {
   const isSyncing = snapshot?.isSyncing ?? false;
   const showSourceBadge = filterEmail === null && accounts.length > 1;
   const hasMoreBeyondAtom = totalFilteredUnread > liveUnreadCount;
+  const renderNow = useMemo(() => new Date(), []);
 
   if (activeMail) {
     return (
@@ -576,7 +725,7 @@ export function PopupApp() {
             detail={detail}
             loading={detailLoading}
             error={detailError}
-            busyAction={detailBusyAction}
+            busyAction={null}
             hasPrev={activeDetailIndex > 0}
             hasNext={
               activeDetailIndex !== -1 &&
@@ -671,51 +820,7 @@ export function PopupApp() {
                 <ExternalLink />
               </Button>
             ) : accounts.length > 1 ? (
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    title="Open Gmail inbox"
-                    aria-label="Open Gmail inbox"
-                  >
-                    <ExternalLink />
-                  </Button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content
-                    align="end"
-                    sideOffset={4}
-                    className="tray-scroll z-50 max-h-[260px] min-w-[230px] overflow-y-auto rounded-lg border bg-background p-1 text-sm text-foreground shadow-md"
-                  >
-                    <DropdownMenu.Label className="px-2.5 py-1 text-xs font-medium text-muted-foreground">
-                      Open in Gmail
-                    </DropdownMenu.Label>
-                    {accounts.map((account) => (
-                      <DropdownMenu.Item
-                        key={account.email}
-                        onSelect={() => {
-                          void openInGmail(account.email);
-                        }}
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 outline-none hover:bg-muted focus:bg-muted"
-                      >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate">{account.email}</span>
-                          {account.mode === "muted" && (
-                            <BellOff className="size-3.5 shrink-0 text-muted-foreground" />
-                          )}
-                        </span>
-                        {account.unreadCount > 0 && (
-                          <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 font-mono text-xs leading-none font-semibold text-foreground tabular-nums">
-                            {account.unreadCount}
-                          </span>
-                        )}
-                      </DropdownMenu.Item>
-                    ))}
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
+              <OpenGmailMenu accounts={accounts} />
             ) : null)}
 
           <Button
@@ -936,13 +1041,11 @@ export function PopupApp() {
                 isRead={mail.isReadInSession}
                 showAccountBadge={showSourceBadge}
                 isKeyboardFocused={index === focusedIndex}
-                onSelect={() => handleSelectMail(mail)}
-                onAction={(target, action) => {
-                  void handleMailAction(target, action);
-                }}
-                onOpenInGmail={(target) => {
-                  void openInGmail(target.accountEmail, target.messageId);
-                }}
+                now={renderNow}
+                onSelect={handleSelectMail}
+                onAction={handleMailAction}
+                onOpenInGmail={handleOpenMailInGmail}
+                onPrefetch={scheduleHoverPrefetch}
               />
             ))}
 
@@ -983,6 +1086,89 @@ export function PopupApp() {
               Dismiss
             </button>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpenGmailMenu({ accounts }: { accounts: AccountState[] }) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [open]);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        title="Open Gmail inbox"
+        aria-label="Open Gmail inbox"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <ExternalLink />
+      </Button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Open in Gmail"
+          className="tray-scroll absolute top-full right-0 z-50 mt-1 max-h-[260px] min-w-[230px] overflow-y-auto rounded-lg border bg-background p-1 text-sm text-foreground shadow-md"
+        >
+          <div className="px-2.5 py-1 text-xs font-medium text-muted-foreground">
+            Open in Gmail
+          </div>
+          {accounts.map((account) => (
+            <button
+              key={account.email}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                void openInGmail(account.email);
+              }}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left outline-none hover:bg-muted focus:bg-muted"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="truncate">{account.email}</span>
+                {account.mode === "muted" && (
+                  <BellOff className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+              </span>
+              {account.unreadCount > 0 && (
+                <span className="shrink-0 rounded-full bg-secondary px-1.5 py-0.5 font-mono text-xs leading-none font-semibold text-foreground tabular-nums">
+                  {account.unreadCount}
+                </span>
+              )}
+            </button>
+          ))}
         </div>
       )}
     </div>

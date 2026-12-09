@@ -48,14 +48,23 @@ export function buildTriageList(
   filterEmail: string | null,
   sessionReadMails: ReadonlyMap<string, MailSummary>,
 ): TriageMailItem[] {
-  const liveUnread = buildUnifiedMails(accounts, filterEmail);
-  const liveKeys = new Set(liveUnread.map((m) => m.key));
-  const visibleAccountSlot = new Map(accounts.map((a) => [a.email, a.slot]));
+  const visibleAccountSlot = new Map<string, number>();
+  const liveKeys = new Set<string>();
+  const merged: TriageMailItem[] = [];
 
-  const merged: TriageMailItem[] = liveUnread.map((mail) => ({
-    ...mail,
-    isReadInSession: false,
-  }));
+  for (const account of accounts) {
+    visibleAccountSlot.set(account.email, account.slot);
+    if (filterEmail && account.email !== filterEmail) {
+      continue;
+    }
+    for (const mail of account.mails) {
+      liveKeys.add(mail.key);
+      merged.push({
+        ...mail,
+        isReadInSession: false,
+      });
+    }
+  }
 
   for (const mail of sessionReadMails.values()) {
     if (liveKeys.has(mail.key)) {
@@ -79,14 +88,24 @@ export function buildTriageList(
 }
 
 function sortMailsNewestFirst<T extends { modified: string }>(items: T[]): T[] {
-  return [...items].sort((a, b) => {
-    const timeA = Date.parse(a.modified);
-    const timeB = Date.parse(b.modified);
-    if (!Number.isNaN(timeA) && !Number.isNaN(timeB) && timeA !== timeB) {
-      return timeB - timeA;
+  if (items.length <= 1) {
+    return items.slice();
+  }
+  const keyed = items.map((item) => ({
+    item,
+    ts: Date.parse(item.modified),
+  }));
+  keyed.sort((a, b) => {
+    if (!Number.isNaN(a.ts) && !Number.isNaN(b.ts) && a.ts !== b.ts) {
+      return b.ts - a.ts;
     }
-    return b.modified.localeCompare(a.modified);
+    return b.item.modified.localeCompare(a.item.modified);
   });
+  const result = new Array<T>(keyed.length);
+  for (let i = 0; i < keyed.length; i++) {
+    result[i] = keyed[i]!.item;
+  }
+  return result;
 }
 
 export function getUnreadAccounts(accounts: AccountState[]): AccountState[] {

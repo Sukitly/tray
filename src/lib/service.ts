@@ -1,4 +1,8 @@
-import { type GmailClient, GmailReauthError } from "./gmail/client";
+import {
+  type GmailClient,
+  GmailReauthError,
+  MAX_ACCOUNT_SLOTS,
+} from "./gmail/client";
 import { normalizeEmail } from "./gmail/parser";
 import type { NotificationTarget, TrayStorage } from "./storage";
 import {
@@ -20,6 +24,7 @@ export interface TrayServiceDeps {
   notifyNewMail: (mail: MailSummary) => Promise<string | null>;
   clearNotification: (notificationId: string) => Promise<void>;
   onSnapshotChanged?: (snapshot: TraySnapshot) => void;
+  hasSnapshotListeners?: () => boolean;
   onPollIntervalChanged?: (minutes: number) => Promise<void>;
   now?: () => Date;
 }
@@ -32,6 +37,34 @@ const REMOVES_FROM_UNREAD: ReadonlySet<GmailActionKind> = new Set([
 ]);
 
 const MAX_NOTIFICATIONS_PER_SYNC = 3;
+const MAX_THREAD_CACHE_SIZE = 30;
+const THREAD_CACHE_TTL_MS = 5 * 60_000;
+
+interface CachedThreadEntry {
+  detail: ThreadDetail;
+  fetchedAt: number;
+}
+
+function buildSyncFingerprint(
+  accounts: AccountState[],
+  knownAccounts: KnownAccount[],
+  notifiedCount: number,
+): string {
+  const parts: string[] = [String(notifiedCount)];
+  for (const known of knownAccounts) {
+    parts.push(`${known.email}@${known.lastSlot}`);
+  }
+  parts.push("|");
+  for (const acc of accounts) {
+    parts.push(
+      `${acc.email}:${acc.slot}:${acc.mode}:${acc.unreadCount}:${acc.modified}:${acc.needsReauth ? 1 : 0}`,
+    );
+    for (const mail of acc.mails) {
+      parts.push(`${mail.messageId}:${mail.modified}:${mail.starred ? 1 : 0}`);
+    }
+  }
+  return parts.join(";");
+}
 
 export class TrayService {
   private readonly deps: TrayServiceDeps;
@@ -45,6 +78,12 @@ export class TrayService {
   private hydrated = false;
   private hydratePromise: Promise<void> | null = null;
   private refreshPromise: Promise<TraySnapshot> | null = null;
+  private lastPersistedFingerprint: string | null = null;
+  private readonly threadCache = new Map<string, CachedThreadEntry>();
+  private readonly threadInFlight = new Map<
+    string,
+    { promise: Promise<ThreadDetail>; prefetch: boolean }
+  >();
 
   constructor(deps: TrayServiceDeps) {
     this.deps = deps;
@@ -66,6 +105,14 @@ export class TrayService {
         this.knownAccounts = persisted.knownAccounts;
         this.notifiedKeys = new Set(persisted.notifiedKeys);
         this.lastSyncedAt = persisted.lastSyncedAt;
+        this.lastPersistedFingerprint =
+          this.lastSyncedAt !== null
+            ? buildSyncFingerprint(
+                this.accounts,
+                this.knownAccounts,
+                this.notifiedKeys.size,
+              )
+            : null;
         this.hydrated = true;
         await this.syncBadge();
       })();
@@ -107,20 +154,64 @@ export class TrayService {
   }
 
   private emitSnapshot(): void {
-    this.deps.onSnapshotChanged?.(this.getSnapshot());
+    if (!this.deps.onSnapshotChanged) {
+      return;
+    }
+    if (this.deps.hasSnapshotListeners && !this.deps.hasSnapshotListeners()) {
+      return;
+    }
+    this.deps.onSnapshotChanged(this.getSnapshot());
   }
 
   private async syncBadge(): Promise<void> {
     await this.deps.updateBadge(this.getTotalActiveUnread());
   }
 
-  private async persistSyncState(): Promise<void> {
+  private async persistSyncState(force = false): Promise<void> {
+    const fingerprint = buildSyncFingerprint(
+      this.accounts,
+      this.knownAccounts,
+      this.notifiedKeys.size,
+    );
+    if (!force && fingerprint === this.lastPersistedFingerprint) {
+      return;
+    }
+    this.lastPersistedFingerprint = fingerprint;
     await this.deps.storage.saveSyncState({
       accounts: this.accounts,
       knownAccounts: this.knownAccounts,
       notifiedKeys: Array.from(this.notifiedKeys),
       lastSyncedAt: this.lastSyncedAt,
     });
+  }
+
+  private getCachedThread(cacheKey: string): ThreadDetail | null {
+    const entry = this.threadCache.get(cacheKey);
+    if (!entry) {
+      return null;
+    }
+    if (this.now().getTime() - entry.fetchedAt > THREAD_CACHE_TTL_MS) {
+      this.threadCache.delete(cacheKey);
+      return null;
+    }
+    // Refresh LRU recency
+    this.threadCache.delete(cacheKey);
+    this.threadCache.set(cacheKey, entry);
+    return entry.detail;
+  }
+
+  private setCachedThread(cacheKey: string, detail: ThreadDetail): void {
+    this.threadCache.delete(cacheKey);
+    this.threadCache.set(cacheKey, {
+      detail,
+      fetchedAt: this.now().getTime(),
+    });
+    if (this.threadCache.size > MAX_THREAD_CACHE_SIZE) {
+      const oldestKey = this.threadCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.threadCache.delete(oldestKey);
+      }
+    }
   }
 
   private computeIgnoredSkipSlots(): Set<number> {
@@ -177,11 +268,36 @@ export class TrayService {
           ? new Set<number>()
           : this.computeIgnoredSkipSlots();
 
-      let feeds = await this.deps.client.scanAccounts({ skipSlots });
+      // During regular polls after initial discovery, only scan up through
+      // known slots + 1 probe slot instead of hitting all 10 slots every 30s.
+      let maxKnownSlot = -1;
+      for (const known of this.knownAccounts) {
+        if (known.lastSlot > maxKnownSlot) {
+          maxKnownSlot = known.lastSlot;
+        }
+      }
+      const boundedMaxSlots =
+        !fullDiscovery && !wasFirstSync && maxKnownSlot >= 0
+          ? Math.min(MAX_ACCOUNT_SLOTS, maxKnownSlot + 2)
+          : undefined;
 
-      // If any account shifted slots (e.g. sign-out/re-login reshuffled /u/n),
-      // immediately re-scan all slots so previously skipped slots don't mask active accounts.
-      if (skipSlots.size > 0 && this.detectSlotShift(feeds)) {
+      let feeds = await this.deps.client.scanAccounts({
+        skipSlots,
+        ...(boundedMaxSlots !== undefined ? { maxSlots: boundedMaxSlots } : {}),
+      });
+
+      const foundNewHigherSlot =
+        boundedMaxSlots !== undefined &&
+        boundedMaxSlots < MAX_ACCOUNT_SLOTS &&
+        feeds.some((f) => f.slot > maxKnownSlot);
+
+      // If any account shifted slots (e.g. sign-out/re-login reshuffled /u/n)
+      // or a newly signed-in account appeared in the probe slot, immediately
+      // re-scan all slots so no active accounts are missed.
+      if (
+        foundNewHigherSlot ||
+        (skipSlots.size > 0 && this.detectSlotShift(feeds))
+      ) {
         feeds = await this.deps.client.scanAccounts();
       }
 
@@ -258,22 +374,26 @@ export class TrayService {
       this.lastSyncedAt = nowIso;
       this.isSyncing = false;
 
-      await this.syncBadge();
-      await this.persistSyncState();
       this.emitSnapshot();
+      await Promise.all([
+        this.syncBadge(),
+        this.persistSyncState(wasFirstSync),
+      ]);
 
       if (this.settings.notificationsEnabled && newActiveMails.length > 0) {
         const toNotify = newActiveMails.slice(0, MAX_NOTIFICATIONS_PER_SYNC);
-        for (const mail of toNotify) {
-          const notifId = await this.deps.notifyNewMail(mail);
-          if (notifId) {
-            await this.deps.storage.saveNotificationTarget(notifId, {
-              accountEmail: mail.accountEmail,
-              slot: mail.slot,
-              messageId: mail.messageId,
-            });
-          }
-        }
+        await Promise.all(
+          toNotify.map(async (mail) => {
+            const notifId = await this.deps.notifyNewMail(mail);
+            if (notifId) {
+              await this.deps.storage.saveNotificationTarget(notifId, {
+                accountEmail: mail.accountEmail,
+                slot: mail.slot,
+                messageId: mail.messageId,
+              });
+            }
+          }),
+        );
       }
 
       return this.getSnapshot();
@@ -355,8 +475,8 @@ export class TrayService {
         }
       }
       account.lastError = undefined;
-      await this.syncBadge();
       this.emitSnapshot();
+      await this.syncBadge();
     }
 
     try {
@@ -371,8 +491,8 @@ export class TrayService {
         account.reauthUrl = undefined;
         account.lastError = undefined;
       }
-      await this.persistSyncState();
       this.emitSnapshot();
+      await this.persistSyncState();
       return this.getSnapshot();
     } catch (caught) {
       // Roll back optimistic UI mutation when Gmail write fails.
@@ -388,9 +508,8 @@ export class TrayService {
               caught instanceof Error ? caught.message : "Gmail action failed",
           };
         }
-        await this.syncBadge();
-        await this.persistSyncState();
         this.emitSnapshot();
+        await Promise.all([this.syncBadge(), this.persistSyncState()]);
       }
       throw caught;
     }
@@ -413,8 +532,8 @@ export class TrayService {
     account.mails = [];
     account.unreadCount = Math.max(0, account.unreadCount - mailsToRead.length);
     account.lastError = undefined;
-    await this.syncBadge();
     this.emitSnapshot();
+    await this.syncBadge();
 
     const results = await Promise.allSettled(
       mailsToRead.map((mail) =>
@@ -464,9 +583,8 @@ export class TrayService {
           lastError: firstErrorMessage,
         };
       }
-      await this.syncBadge();
-      await this.persistSyncState();
       this.emitSnapshot();
+      await Promise.all([this.syncBadge(), this.persistSyncState()]);
       throw new Error(
         firstErrorMessage ?? "Failed to mark all messages as read",
       );
@@ -474,43 +592,80 @@ export class TrayService {
 
     account.needsReauth = false;
     account.reauthUrl = undefined;
-    await this.persistSyncState();
     this.emitSnapshot();
+    await this.persistSyncState();
     return this.getSnapshot();
   }
 
   async fetchThreadDetail(input: {
     accountEmail: string;
     messageId: string;
+    prefetch?: boolean;
   }): Promise<ThreadDetail> {
     await this.ensureHydrated();
-    const account = this.findAccount(input.accountEmail);
-    const slot = account?.slot ?? this.resolveSlotForEmail(input.accountEmail);
+    const normalizedEmail = normalizeEmail(input.accountEmail);
+    const cacheKey = `${normalizedEmail}:${input.messageId}`;
+    const isPrefetch = Boolean(input.prefetch);
+
+    const cached = this.getCachedThread(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const existing = this.threadInFlight.get(cacheKey);
+    if (existing) {
+      try {
+        return await existing.promise;
+      } catch (err) {
+        // If a silent prefetch failed (e.g. needed tab recovery) and a real user
+        // click was waiting on it, fall through to run a full recovery fetch.
+        if (isPrefetch || !existing.prefetch) {
+          throw err;
+        }
+      }
+    }
+
+    const account = this.findAccount(normalizedEmail);
+    const slot = account?.slot ?? this.resolveSlotForEmail(normalizedEmail);
     if (slot === null) {
       throw new Error(`Unknown Gmail account: ${input.accountEmail}`);
     }
 
+    const task = (async (): Promise<ThreadDetail> => {
+      try {
+        const detail = await this.deps.client.fetchThreadDetail({
+          accountEmail: normalizedEmail,
+          slot,
+          messageId: input.messageId,
+          skipRecovery: isPrefetch,
+        });
+        this.setCachedThread(cacheKey, detail);
+        if (account?.needsReauth) {
+          account.needsReauth = false;
+          account.lastError = undefined;
+          this.emitSnapshot();
+        }
+        return detail;
+      } catch (caught) {
+        if (!isPrefetch && account && caught instanceof GmailReauthError) {
+          account.needsReauth = true;
+          account.reauthUrl = caught.reauthUrl;
+          account.lastError = caught.message;
+          this.emitSnapshot();
+          await this.persistSyncState();
+        }
+        throw caught;
+      }
+    })();
+
+    const record = { promise: task, prefetch: isPrefetch };
+    this.threadInFlight.set(cacheKey, record);
     try {
-      const detail = await this.deps.client.fetchThreadDetail({
-        accountEmail: input.accountEmail,
-        slot,
-        messageId: input.messageId,
-      });
-      if (account?.needsReauth) {
-        account.needsReauth = false;
-        account.lastError = undefined;
-        this.emitSnapshot();
+      return await task;
+    } finally {
+      if (this.threadInFlight.get(cacheKey) === record) {
+        this.threadInFlight.delete(cacheKey);
       }
-      return detail;
-    } catch (caught) {
-      if (account && caught instanceof GmailReauthError) {
-        account.needsReauth = true;
-        account.reauthUrl = caught.reauthUrl;
-        account.lastError = caught.message;
-        await this.persistSyncState();
-        this.emitSnapshot();
-      }
-      throw caught;
     }
   }
 

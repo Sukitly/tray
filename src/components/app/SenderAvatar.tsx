@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import {
   extractSenderBrandDomain,
   getBrandFaviconUrl,
@@ -49,7 +49,7 @@ function getInitialImgState(
   return "idle";
 }
 
-export function SenderAvatar({
+export const SenderAvatar = memo(function SenderAvatar({
   name,
   email,
   seed,
@@ -156,4 +156,4 @@ export function SenderAvatar({
       {extractInitial(name)}
     </span>
   );
-}
+});

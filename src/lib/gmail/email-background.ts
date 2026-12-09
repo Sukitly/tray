@@ -1,29 +1,18 @@
-import {
-  getAttribute,
-  type P5Container,
-  querySelectorAll,
-  setAttribute,
-} from "./dom";
-
 export const EMAIL_BG_ATTR = "data-email-bg";
 
+const BACKGROUND_IMAGE_URL_PATTERN = /background(-image)?\s*:[^;"']*url\(/i;
+
 /**
- * Marks elements carrying a background image (legacy `background=` attribute or
- * inline `background`/`background-image: ... url(...)`) so dark-mode Shadow DOM
- * styles can cancel the inversion filter on that element and its subtree.
+ * Returns true when an element carries a legacy `background=` image attribute
+ * or an inline `background` / `background-image: ... url(...)` rule so
+ * dark-mode styles can cancel the inversion filter on that element and its subtree.
  */
-export function liftBackgroundImages(container: P5Container): number {
-  let marked = 0;
-  for (const el of querySelectorAll("[background], [style]", container)) {
-    const attr = getAttribute(el, "background")?.trim() ?? "";
-    const style = getAttribute(el, "style") ?? "";
-    const hasImage =
-      attr !== "" || /background(-image)?\s*:[^;"']*url\(/i.test(style);
-    if (!hasImage) {
-      continue;
-    }
-    setAttribute(el, EMAIL_BG_ATTR, "");
-    marked++;
+export function hasBackgroundImageAttr(
+  backgroundAttr: string | null | undefined,
+  styleAttr: string | null | undefined,
+): boolean {
+  if (backgroundAttr && backgroundAttr.trim() !== "") {
+    return true;
   }
-  return marked;
+  return Boolean(styleAttr && BACKGROUND_IMAGE_URL_PATTERN.test(styleAttr));
 }

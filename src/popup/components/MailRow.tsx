@@ -7,38 +7,44 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
+import { memo } from "react";
 import { SenderAvatar } from "@/components/app/SenderAvatar";
 import { formatCompactMailTime } from "@/lib/gmail/date";
 import type { GmailActionKind, MailSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { formatAccountLabel } from "../triage";
+import { formatAccountLabel, type TriageMailItem } from "../triage";
 
 interface MailRowProps {
-  mail: MailSummary;
+  mail: TriageMailItem;
   isRead?: boolean;
   showAccountBadge: boolean;
   isKeyboardFocused?: boolean;
-  onSelect: (mail: MailSummary) => void;
+  now?: Date;
+  onSelect: (mail: TriageMailItem) => void;
   onAction: (mail: MailSummary, action: GmailActionKind) => void;
   onOpenInGmail: (mail: MailSummary) => void;
+  onPrefetch?: (mail: MailSummary) => void;
 }
 
-export function MailRow({
+export const MailRow = memo(function MailRow({
   mail,
   isRead = false,
   showAccountBadge,
   isKeyboardFocused = false,
+  now,
   onSelect,
   onAction,
   onOpenInGmail,
+  onPrefetch,
 }: MailRowProps) {
-  const timeLabel = formatCompactMailTime(mail.modified);
+  const timeLabel = formatCompactMailTime(mail.modified, now);
   const isStarred = Boolean(mail.starred);
 
   return (
     <div
       data-mail-key={mail.key}
       data-read={isRead || undefined}
+      onPointerEnter={onPrefetch ? () => onPrefetch(mail) : undefined}
       className={cn(
         "group relative border-b border-border/55 transition-colors last:border-b-0",
         isRead && "bg-muted/20",
@@ -48,6 +54,7 @@ export function MailRow({
       <button
         type="button"
         onClick={() => onSelect(mail)}
+        onFocus={onPrefetch ? () => onPrefetch(mail) : undefined}
         className="flex w-full cursor-pointer items-start gap-3 px-4 py-3 text-left transition-colors outline-none hover:bg-muted/45 focus-visible:bg-muted/60"
       >
         <SenderAvatar
@@ -169,7 +176,7 @@ export function MailRow({
       </div>
     </div>
   );
-}
+});
 
 function ActionIconButton({
   label,

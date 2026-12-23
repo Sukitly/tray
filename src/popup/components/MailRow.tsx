@@ -126,7 +126,7 @@ export const MailRow = memo(function MailRow({
       <div
         role="toolbar"
         aria-label="Message actions"
-        className="pointer-events-none absolute top-1.5 right-3 flex items-center gap-0.5 rounded-lg border border-border/80 bg-background/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
+        className="pointer-events-none absolute top-0.5 right-3 flex items-center gap-0.5 rounded-lg border border-border/80 bg-background/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100"
       >
         <ActionIconButton
           label="Archive (e)"
@@ -196,7 +196,7 @@ function ActionIconButton({
         event.stopPropagation();
         onClick();
       }}
-      className="flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 [&_svg]:size-3.5"
+      className="flex size-8 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/40 [&_svg]:size-[18px]"
     >
       {children}
     </button>

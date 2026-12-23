@@ -3,13 +3,13 @@ import { crx } from "@crxjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
-import manifest from "./src/manifest.config";
+import manifest from "./src/manifest.config.ts";
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss(), crx({ manifest })],
   resolve: {
     alias: {
-      "@": resolve(__dirname, "./src"),
+      "@": resolve(import.meta.dirname, "./src"),
     },
   },
   build: {

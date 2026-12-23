@@ -403,9 +403,8 @@ export function PopupApp({
 
   const handleMailAction = useCallback(
     async (mail: MailSummary, action: GmailActionKind) => {
-      if (action === "read") {
-        rememberSessionRead(mail);
-      } else if (
+      if (
+        action === "read" ||
         action === "unread" ||
         action === "archive" ||
         action === "delete" ||
@@ -432,9 +431,6 @@ export function PopupApp({
         });
         setSnapshot(next);
       } catch (caught) {
-        if (action === "read") {
-          forgetSessionRead(mail.key);
-        }
         showTransientNotice(
           formatFriendlyError(
             caught,
@@ -444,7 +440,7 @@ export function PopupApp({
         );
       }
     },
-    [forgetSessionRead, rememberSessionRead, showTransientNotice],
+    [forgetSessionRead, showTransientNotice],
   );
 
   const activeDetailIndex = useMemo(() => {

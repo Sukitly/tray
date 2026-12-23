@@ -1,5 +1,5 @@
 import { defineManifest } from "@crxjs/vite-plugin";
-import { OPTIONS_PAGE, POPUP_PAGE } from "./lib/extension/paths";
+import { OPTIONS_PAGE, POPUP_PAGE } from "./lib/extension/paths.ts";
 
 export default defineManifest({
   manifest_version: 3,

@@ -847,31 +847,35 @@ export function PopupApp({
         </div>
       </header>
 
-      {/* Account filter pills: only shown when 2+ accounts have items in view */}
-      {pillAccounts.length >= 2 && (
+      {accounts.length > 1 && pillAccounts.length > 0 && (
         <div
           role="tablist"
           aria-label="Filter by account"
           className="tray-scroll flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-muted/25 px-3.5 py-2"
         >
-          <FilterPill
-            selected={filterEmail === null}
-            label="All"
-            count={getFilteredUnreadTotal(accounts, null)}
-            onClick={() => {
-              setFilterEmail(null);
-              setFocusedIndex(-1);
-            }}
-          />
+          {pillAccounts.length > 1 && (
+            <FilterPill
+              selected={filterEmail === null}
+              label="All"
+              count={getFilteredUnreadTotal(accounts, null)}
+              onClick={() => {
+                setFilterEmail(null);
+                setFocusedIndex(-1);
+              }}
+            />
+          )}
           {pillAccounts.map((acc) => (
             <FilterPill
               key={acc.email}
-              selected={filterEmail === acc.email}
+              selected={pillAccounts.length === 1 || filterEmail === acc.email}
               label={formatAccountLabel(acc.email)}
               title={acc.email}
               muted={acc.mode === "muted"}
               count={acc.unreadCount}
               onClick={() => {
+                if (pillAccounts.length === 1) {
+                  return;
+                }
                 setFilterEmail((prev) =>
                   prev === acc.email ? null : acc.email,
                 );
@@ -1196,7 +1200,7 @@ function FilterPill({
       className={cn(
         "inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
         selected
-          ? "bg-foreground text-background"
+          ? "border border-transparent bg-foreground text-background"
           : "border border-border/80 bg-background text-muted-foreground hover:text-foreground",
       )}
     >
